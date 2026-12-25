@@ -1,14 +1,35 @@
 import { createServerClient, type CookieOptions } from "@supabase/ssr";
+import { createClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 import type { AuthContextInfo } from "@/lib/types";
 
-function getSupabaseEnv() {
+export function getSupabaseEnv() {
   const url = process.env.SUPABASE_URL;
   const key = process.env.SUPABASE_PUBLISHABLE_KEY;
   if (!url || !key) {
     throw new Error("Missing SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY on server.");
   }
   return { url, key };
+}
+
+/**
+ * Strictly user-scoped Supabase client carrying an explicit user JWT.
+ * Preserves full Row-Level Security (role `authenticated`, auth.uid() = JWT sub).
+ * Never uses a service-role key.
+ */
+export function createUserScopedSupabase(accessToken: string) {
+  const { url, key } = getSupabaseEnv();
+  return createClient(url, key, {
+    global: {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    },
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  });
 }
 
 export async function createServerSupabase() {
@@ -45,20 +66,28 @@ export async function getAuthContext(): Promise<{
 
   if (error || !user) return null;
 
-  const { data: profile } = await supabase
+  const { data: profile, error: profileError } = await supabase
     .from("profiles")
     .select("id, company_id, full_name, email, role")
     .eq("id", user.id)
-    .single();
+    .maybeSingle();
 
-  if (!profile) return null;
+  if (profileError) {
+    console.error("[getAuthContext] profiles query failed:", profileError.message);
+    return null;
+  }
+  if (!profile || !profile.company_id) return null;
 
-  const { data: company } = await supabase
+  const { data: company, error: companyError } = await supabase
     .from("companies")
     .select("id, name, slug")
     .eq("id", profile.company_id)
-    .single();
+    .maybeSingle();
 
+  if (companyError) {
+    console.error("[getAuthContext] companies query failed:", companyError.message);
+    return null;
+  }
   if (!company) return null;
 
   return {

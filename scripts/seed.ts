@@ -119,18 +119,22 @@ async function attachDemoUsers(
   const supabaseUrl = process.env.SUPABASE_URL;
 
   const mappings = [
-    { email: oakmereEmail, companyId: oakmereId, fullName: "Alex Rivera (Oakmere Staff)", role: "admin" },
+    { email: oakmereEmail || "rohithpoojary.offical@gmail.com", companyId: oakmereId, fullName: "Oakmere Staff", role: "admin" },
     { email: companyBEmail, companyId: companyBId, fullName: "Jordan Ellis (Company B)", role: "admin" },
   ];
 
   for (const m of mappings) {
     if (!m.email) continue;
     const found = await client.query(
-      `SELECT id, email FROM auth.users WHERE lower(email) = lower($1) LIMIT 1`,
+      `SELECT id, email, raw_user_meta_data FROM auth.users WHERE lower(email) = lower($1) LIMIT 1`,
       [m.email]
     );
     if (found.rowCount && found.rowCount > 0) {
-      const userId = found.rows[0].id as string;
+      const row = found.rows[0];
+      const userId = row.id as string;
+      const resolvedName =
+        (row.raw_user_meta_data?.full_name as string | undefined)?.trim() ||
+        m.fullName;
       await client.query(
         `INSERT INTO public.profiles (id, company_id, full_name, email, role)
          VALUES ($1, $2, $3, $4, $5)
@@ -139,10 +143,10 @@ async function attachDemoUsers(
            full_name = EXCLUDED.full_name,
            email = EXCLUDED.email,
            role = EXCLUDED.role`,
-        [userId, m.companyId, m.fullName, m.email, m.role]
+        [userId, m.companyId, resolvedName, row.email, m.role]
       );
-      console.log(`Linked existing Auth user ${m.email} -> company ${m.companyId}`);
-    } else if (serviceKey && supabaseUrl) {
+      console.log(`Linked existing Auth user ${row.email} -> company ${m.companyId}`);
+    } else if (serviceKey && supabaseUrl && m.email !== "rohithpoojary.offical@gmail.com") {
       const demoPassword = process.env.DEMO_USER_PASSWORD;
       if (!demoPassword) {
         console.log(`Skipping auto-create for ${m.email} (set DEMO_USER_PASSWORD in .env.local).`);
@@ -172,16 +176,25 @@ async function attachDemoUsers(
     }
   }
 
-  // Also report any unlinked auth users cleanly
-  const unlinked = await client.query(
-    `SELECT u.email FROM auth.users u
-     LEFT JOIN public.profiles p ON p.id = u.id
-     WHERE p.id IS NULL`
+  // Also link any remaining auth users without a profiles row to Oakmere Industrial
+  const linkedExtra = await client.query(
+    `INSERT INTO public.profiles (id, company_id, full_name, email, role)
+     SELECT
+       u.id,
+       $1::uuid,
+       COALESCE(NULLIF(trim(u.raw_user_meta_data->>'full_name'), ''), split_part(COALESCE(u.email, 'staff'), '@', 1)),
+       COALESCE(u.email, u.id::text || '@unknown.local'),
+       'staff'
+     FROM auth.users u
+     WHERE NOT EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = u.id)
+     ON CONFLICT (id) DO NOTHING
+     RETURNING email`,
+    [oakmereId]
   );
-  if (unlinked.rowCount && unlinked.rowCount > 0) {
+  if (linkedExtra.rowCount && linkedExtra.rowCount > 0) {
     console.log(
-      "Note: Found Auth user(s) without a company profile:",
-      unlinked.rows.map((r) => r.email).join(", ")
+      "Linked previously unlinked Auth user(s) to Oakmere Industrial:",
+      linkedExtra.rows.map((r) => r.email).join(", ")
     );
   }
 }
@@ -229,5 +242,11 @@ async function main() {
 
 main().catch((err) => {
   console.error("Seed failed:", err.message);
+  if (String(err.message).includes("password authentication failed")) {
+    console.error(
+      "\nTip: Update DATABASE_URL in .env.local with the password from Supabase Dashboard -> Connect -> Session pooler,\n" +
+      "or run supabase/seed.sql directly inside Supabase Dashboard -> SQL Editor (no password needed)."
+    );
+  }
   process.exit(1);
 });
