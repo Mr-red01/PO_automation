@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getAuthContext } from "@/lib/supabase/server";
+import { getServerWriteClient } from "@/lib/supabase/admin";
 import { extractPOFromPdf } from "@/lib/gemini";
 import { validatePOData } from "@/lib/validation";
 import { appendAuditLog, appendRunLog, upsertStepRun } from "@/lib/pipeline";
@@ -15,16 +16,27 @@ export async function POST(
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }
   const { supabase, auth } = ctx;
+  const { client: db } = getServerWriteClient(supabase);
   const { id } = await context.params;
 
-  const { data: po, error } = await supabase
+  const { data: po, error } = await db
     .from("purchase_orders")
     .select("*")
     .eq("id", id)
-    .single();
+    .eq("company_id", auth.companyId)
+    .maybeSingle();
 
-  if (error || !po) {
+  if (error) {
+    return NextResponse.json(
+      { error: `Could not load PO (${error.code || "DB_ERROR"}): ${error.message}` },
+      { status: 500 }
+    );
+  }
+  if (!po) {
     return NextResponse.json({ error: "Purchase order not found." }, { status: 404 });
+  }
+  if (!String(po.storage_path).startsWith(`${auth.companyId}/`)) {
+    return NextResponse.json({ error: "Access denied." }, { status: 403 });
   }
 
   if (po.status === "done" || po.status === "approved") {
@@ -35,23 +47,24 @@ export async function POST(
   }
 
   const startedAt = new Date().toISOString();
-  await supabase
+  await db
     .from("purchase_orders")
     .update({ status: "reading", error_message: null })
-    .eq("id", id);
+    .eq("id", id)
+    .eq("company_id", auth.companyId);
 
-  await upsertStepRun(supabase, auth.companyId, id, "ai_read", {
+  await upsertStepRun(db, auth.companyId, id, "ai_read", {
     status: "running",
     status_message: "Downloading PDF from private storage…",
     started_at: startedAt,
     finished_at: null,
     error_message: null,
   });
-  await appendRunLog(supabase, auth.companyId, id, "ai_read", "Opening PDF from private vault…");
-  await appendAuditLog(supabase, auth.companyId, auth.userId, "ai_read_started", {}, id);
+  await appendRunLog(db, auth.companyId, id, "ai_read", "Opening PDF from private vault…");
+  await appendAuditLog(db, auth.companyId, auth.userId, "ai_read_started", {}, id);
 
   try {
-    const { data: pdfBlob, error: dlError } = await supabase.storage
+    const { data: pdfBlob, error: dlError } = await db.storage
       .from("po-files")
       .download(po.storage_path);
 
@@ -61,13 +74,13 @@ export async function POST(
 
     const pdfBuffer = Buffer.from(await pdfBlob.arrayBuffer());
 
-    await upsertStepRun(supabase, auth.companyId, id, "ai_read", {
+    await upsertStepRun(db, auth.companyId, id, "ai_read", {
       status: "running",
       status_message: "Reading fields with Gemini (no tools, data-only)…",
       started_at: startedAt,
     });
     await appendRunLog(
-      supabase,
+      db,
       auth.companyId,
       id,
       "ai_read",
@@ -77,7 +90,7 @@ export async function POST(
     const extraction = await extractPOFromPdf(pdfBuffer);
 
     await appendRunLog(
-      supabase,
+      db,
       auth.companyId,
       id,
       "ai_read",
@@ -86,23 +99,32 @@ export async function POST(
     );
 
     await appendRunLog(
-      supabase,
+      db,
       auth.companyId,
       id,
       "review",
       "Running plain-code checks (totals, catalog, prices, customer, ship date)…"
     );
 
-    // Fetch company catalog and customers under RLS
+    // Fetch company catalog and customers strictly scoped to auth.companyId
     const [partsRes, customersRes] = await Promise.all([
-      supabase
+      db
         .from("parts")
         .select("part_number, description, unit, unit_price")
+        .eq("company_id", auth.companyId)
         .eq("active", true),
-      supabase
+      db
         .from("customers")
-        .select("id, name, normalized_name"),
+        .select("id, name, normalized_name")
+        .eq("company_id", auth.companyId),
     ]);
+
+    if (partsRes.error) {
+      throw new Error(`Failed to read parts catalog: ${partsRes.error.message}`);
+    }
+    if (customersRes.error) {
+      throw new Error(`Failed to read customers: ${customersRes.error.message}`);
+    }
 
     const validation = validatePOData(
       extraction.data,
@@ -111,7 +133,7 @@ export async function POST(
     );
 
     const finishedAt = new Date().toISOString();
-    await supabase
+    const { error: updateErr } = await db
       .from("purchase_orders")
       .update({
         status: "needs_review",
@@ -127,9 +149,14 @@ export async function POST(
         ai_completed_at: finishedAt,
         error_message: null,
       })
-      .eq("id", id);
+      .eq("id", id)
+      .eq("company_id", auth.companyId);
 
-    await upsertStepRun(supabase, auth.companyId, id, "ai_read", {
+    if (updateErr) {
+      throw new Error(`Failed to save extraction results: ${updateErr.message}`);
+    }
+
+    await upsertStepRun(db, auth.companyId, id, "ai_read", {
       status: "done",
       status_message: `Read ${extraction.data.lines.length} line(s) · ${extraction.totalTokens ?? "n/a"} tokens`,
       started_at: startedAt,
@@ -144,7 +171,7 @@ export async function POST(
       },
     });
 
-    await upsertStepRun(supabase, auth.companyId, id, "review", {
+    await upsertStepRun(db, auth.companyId, id, "review", {
       status: "running",
       status_message: validation.all_passed
         ? "All checks passed — waiting for human approval"
@@ -154,7 +181,7 @@ export async function POST(
 
     const passCount = validation.checks.filter((c) => c.status === "pass").length;
     await appendRunLog(
-      supabase,
+      db,
       auth.companyId,
       id,
       "review",
@@ -163,7 +190,7 @@ export async function POST(
     );
 
     await appendAuditLog(
-      supabase,
+      db,
       auth.companyId,
       auth.userId,
       "ai_read_completed",
@@ -198,12 +225,13 @@ export async function POST(
     const message = err instanceof Error ? err.message : "AI extraction failed.";
     const failedAt = new Date().toISOString();
 
-    await supabase
+    await db
       .from("purchase_orders")
       .update({ status: "failed", error_message: message })
-      .eq("id", id);
+      .eq("id", id)
+      .eq("company_id", auth.companyId);
 
-    await upsertStepRun(supabase, auth.companyId, id, "ai_read", {
+    await upsertStepRun(db, auth.companyId, id, "ai_read", {
       status: "failed",
       status_message: "AI read failed",
       started_at: startedAt,
@@ -211,9 +239,9 @@ export async function POST(
       error_message: message,
     });
 
-    await appendRunLog(supabase, auth.companyId, id, "ai_read", message, "error");
+    await appendRunLog(db, auth.companyId, id, "ai_read", message, "error");
     await appendAuditLog(
-      supabase,
+      db,
       auth.companyId,
       auth.userId,
       "ai_read_failed",

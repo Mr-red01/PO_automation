@@ -96,13 +96,16 @@ export async function appendRunLog(
   message: string,
   level: "info" | "warn" | "error" | "success" = "info"
 ) {
-  await supabase.from("po_run_logs").insert({
+  const { error } = await supabase.from("po_run_logs").insert({
     company_id: companyId,
     po_id: poId,
     step_key: stepKey,
     level,
     message,
   });
+  if (error) {
+    console.error("[appendRunLog] failed:", error.code, error.message);
+  }
 }
 
 export async function appendAuditLog(
@@ -113,13 +116,16 @@ export async function appendAuditLog(
   details: Record<string, unknown> = {},
   poId: string | null = null
 ) {
-  await supabase.from("audit_logs").insert({
+  const { error } = await supabase.from("audit_logs").insert({
     company_id: companyId,
     po_id: poId,
     actor_user_id: actorUserId,
     action,
     details,
   });
+  if (error) {
+    console.error("[appendAuditLog] failed:", error.code, error.message);
+  }
 }
 
 export async function upsertStepRun(
@@ -136,7 +142,7 @@ export async function upsertStepRun(
     error_message?: string | null;
   }
 ) {
-  await supabase.from("po_step_runs").upsert(
+  const { error } = await supabase.from("po_step_runs").upsert(
     {
       company_id: companyId,
       po_id: poId,
@@ -145,4 +151,7 @@ export async function upsertStepRun(
     },
     { onConflict: "po_id,step_key" }
   );
+  if (error) {
+    console.error(`[upsertStepRun:${stepKey}] failed:`, error.code, error.message);
+  }
 }

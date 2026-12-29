@@ -1,8 +1,9 @@
 import { Suspense } from "react";
-import { notFound } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { getAuthContext } from "@/lib/supabase/server";
+import { getServerWriteClient } from "@/lib/supabase/admin";
 import { PipelineView } from "@/components/PipelineView";
+import { PONotFoundCard } from "@/components/PONotFoundCard";
 import type { PORunLog, POStepRun, PurchaseOrderRow } from "@/lib/types";
 
 export default async function POPipelinePage({
@@ -12,33 +13,55 @@ export default async function POPipelinePage({
 }) {
   const ctx = await getAuthContext();
   if (!ctx) return null;
-  const { supabase } = ctx;
+  const { supabase, auth } = ctx;
+  const { client: db } = getServerWriteClient(supabase);
   const { id } = await params;
 
-  const { data: po } = await supabase
+  const { data: po, error } = await db
     .from("purchase_orders")
     .select("*")
     .eq("id", id)
-    .single();
+    .eq("company_id", auth.companyId)
+    .maybeSingle();
 
-  if (!po) notFound();
+  if (error) {
+    console.error("[/pos/[id]] purchase_orders query failed:", error.code, error.message);
+    return (
+      <PONotFoundCard
+        poId={id}
+        companyName={auth.companyName}
+        errorMessage={`${error.code || "DB_ERROR"}: ${error.message}`}
+      />
+    );
+  }
+
+  if (!po) {
+    return <PONotFoundCard poId={id} companyName={auth.companyName} />;
+  }
 
   const [stepsRes, logsRes, soRes, filesRes] = await Promise.all([
-    supabase.from("po_step_runs").select("*").eq("po_id", id),
-    supabase
+    db
+      .from("po_step_runs")
+      .select("*")
+      .eq("po_id", id)
+      .eq("company_id", auth.companyId),
+    db
       .from("po_run_logs")
       .select("*")
       .eq("po_id", id)
+      .eq("company_id", auth.companyId)
       .order("created_at", { ascending: true }),
-    supabase
+    db
       .from("sales_orders")
       .select("id, so_number, total, status")
       .eq("po_id", id)
+      .eq("company_id", auth.companyId)
       .maybeSingle(),
-    supabase
+    db
       .from("customer_files")
       .select("id, file_type, filename")
-      .eq("po_id", id),
+      .eq("po_id", id)
+      .eq("company_id", auth.companyId),
   ]);
 
   return (

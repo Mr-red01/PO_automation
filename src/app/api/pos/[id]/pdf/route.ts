@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getAuthContext } from "@/lib/supabase/server";
+import { getServerWriteClient } from "@/lib/supabase/admin";
 
 export async function GET(
   _request: Request,
@@ -9,20 +10,25 @@ export async function GET(
   if (!ctx) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }
-  const { supabase } = ctx;
+  const { supabase, auth } = ctx;
+  const { client: db } = getServerWriteClient(supabase);
   const { id } = await context.params;
 
-  const { data: po, error } = await supabase
+  const { data: po, error } = await db
     .from("purchase_orders")
     .select("storage_path, original_filename")
     .eq("id", id)
-    .single();
+    .eq("company_id", auth.companyId)
+    .maybeSingle();
 
   if (error || !po) {
     return NextResponse.json({ error: "Purchase order not found." }, { status: 404 });
   }
+  if (!po.storage_path.startsWith(`${auth.companyId}/`)) {
+    return NextResponse.json({ error: "Access denied." }, { status: 403 });
+  }
 
-  const { data: blob, error: dlErr } = await supabase.storage
+  const { data: blob, error: dlErr } = await db.storage
     .from("po-files")
     .download(po.storage_path);
 

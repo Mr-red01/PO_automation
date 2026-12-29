@@ -1,0 +1,19 @@
+# Oakmere order desk: copy to .env.local and fill in.
+# Never put real keys in this file.
+
+# Supabase: database, sign-in and file storage
+SUPABASE_URL=https://your-project-ref.supabase.co
+SUPABASE_PUBLISHABLE_KEY=your-publishable-key
+SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
+DATABASE_URL=postgresql://user:password@host:5432/postgres
+
+# Google Gemini: reads the PO
+GEMINI_API_KEY=your-gemini-api-key
+GEMINI_MODEL=gemini-3.8-flash
+
+# Resend: sends the confirmation email
+RESEND_API_KEY=your-resend-api-key
+EMAIL_FROM=Oakmere Orders <onboarding@resend.dev>
+
+# Demo mode: every confirmation goes here, never to the address on the PO
+TEST_INBOX=your-test-email@example.com

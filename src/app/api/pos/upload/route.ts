@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { getAuthContext } from "@/lib/supabase/server";
+import { getServerWriteClient } from "@/lib/supabase/admin";
 import { appendAuditLog, appendRunLog, upsertStepRun } from "@/lib/pipeline";
 import { slugifyPathSegment } from "@/lib/validation";
 import type { StepKey } from "@/lib/types";
@@ -14,6 +15,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }
   const { supabase, auth } = ctx;
+  const { client: db, isServiceRole } = getServerWriteClient(supabase);
 
   let formData: FormData;
   try {
@@ -51,8 +53,8 @@ export async function POST(request: Request) {
   const cleanFilename = `${safeBase}.pdf`;
   const storagePath = `${auth.companyId}/pos/${poId}/${cleanFilename}`;
 
-  // Upload to private bucket first; clean up if rate limit blocks the DB insert.
-  const { error: uploadError } = await supabase.storage
+  // Upload to private company-scoped storage path
+  const { error: uploadError } = await db.storage
     .from("po-files")
     .upload(storagePath, buffer, {
       contentType: "application/pdf",
@@ -66,51 +68,119 @@ export async function POST(request: Request) {
     );
   }
 
-  // Atomic rate-limit check + PO creation (50 POs / user / rolling hour)
-  const { data: createdPo, error: rpcError } = await supabase.rpc(
-    "create_po_if_under_limit",
-    {
-      p_po_id: poId,
-      p_original_filename: file.name.slice(0, 200),
-      p_storage_path: storagePath,
-      p_file_size_bytes: buffer.length,
-      p_max_per_hour: MAX_UPLOADS_PER_HOUR,
-    }
-  );
+  // Enforce 50 POs / hour / user rate limit & insert PO row
+  let createdPo: Record<string, unknown> | null = null;
 
-  if (rpcError) {
-    await supabase.storage.from("po-files").remove([storagePath]);
-    if (rpcError.message.includes("RATE_LIMIT_EXCEEDED")) {
+  if (isServiceRole) {
+    // Explicit company- and user-scoped rate limit check when using service-role client
+    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const { count, error: countErr } = await db
+      .from("purchase_orders")
+      .select("id", { count: "exact", head: true })
+      .eq("company_id", auth.companyId)
+      .eq("uploaded_by", auth.userId)
+      .gte("uploaded_at", oneHourAgo);
+
+    if (countErr) {
+      await db.storage.from("po-files").remove([storagePath]);
+      return NextResponse.json(
+        { error: `Could not check upload rate limit: ${countErr.message}` },
+        { status: 500 }
+      );
+    }
+
+    if ((count ?? 0) >= MAX_UPLOADS_PER_HOUR) {
+      await db.storage.from("po-files").remove([storagePath]);
       return NextResponse.json(
         { error: "Upload limit reached: max 50 POs per hour per user." },
         { status: 429, headers: { "Retry-After": "3600" } }
       );
     }
-    return NextResponse.json(
-      { error: `Could not create PO record: ${rpcError.message}` },
-      { status: 500 }
+
+    const { data: inserted, error: insertErr } = await db
+      .from("purchase_orders")
+      .insert({
+        id: poId,
+        company_id: auth.companyId,
+        uploaded_by: auth.userId,
+        status: "reading",
+        original_filename: file.name.slice(0, 200),
+        storage_path: storagePath,
+        file_size_bytes: buffer.length,
+      })
+      .select("*")
+      .single();
+
+    if (insertErr || !inserted) {
+      await db.storage.from("po-files").remove([storagePath]);
+      return NextResponse.json(
+        { error: `Could not create PO record: ${insertErr?.message ?? "Unknown error"}` },
+        { status: 500 }
+      );
+    }
+    createdPo = inserted;
+  } else {
+    // Authenticated RLS client path: atomic RPC checks auth.uid() & rate limit
+    const { data: rpcRow, error: rpcError } = await supabase.rpc(
+      "create_po_if_under_limit",
+      {
+        p_po_id: poId,
+        p_original_filename: file.name.slice(0, 200),
+        p_storage_path: storagePath,
+        p_file_size_bytes: buffer.length,
+        p_max_per_hour: MAX_UPLOADS_PER_HOUR,
+      }
     );
+
+    if (rpcError || !rpcRow) {
+      await db.storage.from("po-files").remove([storagePath]);
+      if (rpcError?.message.includes("RATE_LIMIT_EXCEEDED")) {
+        return NextResponse.json(
+          { error: "Upload limit reached: max 50 POs per hour per user." },
+          { status: 429, headers: { "Retry-After": "3600" } }
+        );
+      }
+      return NextResponse.json(
+        {
+          error: `Could not create PO record (${rpcError?.code || "DB_ERROR"}): ${rpcError?.message ?? "No row returned"}. Apply supabase/migrations/0002_grants_and_rls_fix.sql or set SUPABASE_SERVICE_ROLE_KEY.`,
+        },
+        { status: 500 }
+      );
+    }
+    createdPo = rpcRow as Record<string, unknown>;
   }
 
   const now = new Date().toISOString();
-  await upsertStepRun(supabase, auth.companyId, poId, "upload", {
+  await upsertStepRun(db, auth.companyId, poId, "upload", {
     status: "done",
     status_message: `Saved ${file.name} (${Math.round(buffer.length / 1024)} KB)`,
     started_at: now,
     finished_at: now,
-    result_json: { filename: file.name, size_bytes: buffer.length, storage_path: storagePath },
+    result_json: {
+      filename: file.name,
+      size_bytes: buffer.length,
+      storage_path: storagePath,
+    },
   });
 
-  const pendingSteps: StepKey[] = ["ai_read", "review", "erp", "crm", "folder", "order_log", "email"];
+  const pendingSteps: StepKey[] = [
+    "ai_read",
+    "review",
+    "erp",
+    "crm",
+    "folder",
+    "order_log",
+    "email",
+  ];
   for (const stepKey of pendingSteps) {
-    await upsertStepRun(supabase, auth.companyId, poId, stepKey, {
+    await upsertStepRun(db, auth.companyId, poId, stepKey, {
       status: "pending",
       status_message: null,
     });
   }
 
   await appendRunLog(
-    supabase,
+    db,
     auth.companyId,
     poId,
     "upload",
@@ -118,7 +188,7 @@ export async function POST(request: Request) {
     "success"
   );
   await appendAuditLog(
-    supabase,
+    db,
     auth.companyId,
     auth.userId,
     "po_uploaded",

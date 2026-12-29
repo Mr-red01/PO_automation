@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getAuthContext } from "@/lib/supabase/server";
+import { getServerWriteClient } from "@/lib/supabase/admin";
 import { buildOrderLogWorkbook } from "@/lib/excel";
 import { appendAuditLog } from "@/lib/pipeline";
 
@@ -9,10 +10,12 @@ export async function GET() {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }
   const { supabase, auth } = ctx;
+  const { client: db } = getServerWriteClient(supabase);
 
-  const { data: rows, error } = await supabase
+  const { data: rows, error } = await db
     .from("order_log_entries")
     .select("*")
+    .eq("company_id", auth.companyId)
     .order("approved_at", { ascending: false });
 
   if (error) {
@@ -31,7 +34,7 @@ export async function GET() {
     }))
   );
 
-  await appendAuditLog(supabase, auth.companyId, auth.userId, "order_log_exported", {
+  await appendAuditLog(db, auth.companyId, auth.userId, "order_log_exported", {
     row_count: rows?.length ?? 0,
   });
 

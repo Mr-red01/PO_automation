@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getAuthContext } from "@/lib/supabase/server";
+import { getServerWriteClient } from "@/lib/supabase/admin";
 import { poDataSchema } from "@/lib/schemas";
 import { validatePOData } from "@/lib/validation";
 import { appendAuditLog, appendRunLog } from "@/lib/pipeline";
@@ -13,15 +14,23 @@ export async function PATCH(
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }
   const { supabase, auth } = ctx;
+  const { client: db } = getServerWriteClient(supabase);
   const { id } = await context.params;
 
-  const { data: po, error } = await supabase
+  const { data: po, error } = await db
     .from("purchase_orders")
     .select("id, status")
     .eq("id", id)
-    .single();
+    .eq("company_id", auth.companyId)
+    .maybeSingle();
 
-  if (error || !po) {
+  if (error) {
+    return NextResponse.json(
+      { error: `Could not load PO (${error.code || "DB_ERROR"}): ${error.message}` },
+      { status: 500 }
+    );
+  }
+  if (!po) {
     return NextResponse.json({ error: "Purchase order not found." }, { status: 404 });
   }
   if (po.status === "approved" || po.status === "done") {
@@ -47,8 +56,15 @@ export async function PATCH(
   }
 
   const [partsRes, customersRes] = await Promise.all([
-    supabase.from("parts").select("part_number, description, unit, unit_price").eq("active", true),
-    supabase.from("customers").select("id, name, normalized_name"),
+    db
+      .from("parts")
+      .select("part_number, description, unit, unit_price")
+      .eq("company_id", auth.companyId)
+      .eq("active", true),
+    db
+      .from("customers")
+      .select("id, name, normalized_name")
+      .eq("company_id", auth.companyId),
   ]);
 
   const validation = validatePOData(
@@ -57,27 +73,28 @@ export async function PATCH(
     customersRes.data ?? []
   );
 
-  const { error: updateError } = await supabase
+  const { error: updateError } = await db
     .from("purchase_orders")
     .update({
       reviewed_json: parsed.data,
       validation_json: validation,
     })
-    .eq("id", id);
+    .eq("id", id)
+    .eq("company_id", auth.companyId);
 
   if (updateError) {
     return NextResponse.json({ error: updateError.message }, { status: 500 });
   }
 
   await appendRunLog(
-    supabase,
+    db,
     auth.companyId,
     id,
     "review",
     `Draft saved by ${auth.fullName} — nothing written to downstream systems yet.`
   );
   await appendAuditLog(
-    supabase,
+    db,
     auth.companyId,
     auth.userId,
     "draft_edited",
